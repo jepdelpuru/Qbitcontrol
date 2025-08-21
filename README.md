@@ -2,6 +2,7 @@
 
 Un bot de Telegram completo y robusto que crea un panel de control interactivo para monitorizar y gestionar tu cliente qBittorrent. Ofrece una visión detallada en tiempo real, acciones rápidas y la capacidad de añadir descargas directamente desde Telegram.
 
+Usarlo junto a https://github.com/jepdelpuru/Qbittrackerscan con cron
 
 ## ✨ Características Principales
 
