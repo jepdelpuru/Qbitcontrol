@@ -78,7 +78,7 @@ Sigue estos pasos para configurar y lanzar tu propio bot.
 
 ### 3. Configuración
 
-Abre el archivo `qbitmonitorBotonesND.py` y edita la sección de `CONFIGURACIÓN` con tus propios datos.
+Abre el archivo `qbitmonitor.py` y edita la sección de `CONFIGURACIÓN` con tus propios datos.
 
 ```python
 # --- CONFIGURACIÓN ---
