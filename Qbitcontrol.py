@@ -178,6 +178,27 @@ def generate_speed_bar(current_speed_bytes, max_speed_bytes):
 
     return fill_char * filled_blocks + "⬜️" * (12 - filled_blocks)
 
+async def restart_qnap_service():
+    """Se conecta al QNAP por SSH y ejecuta el comando de reinicio."""
+    loop = asyncio.get_running_loop()
+    try:
+        def ssh_command():
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client.connect(QNAP_HOST, port=QNAP_PORT, username=QNAP_USER, password=QNAP_PASS, timeout=15)
+            stdin, stdout, stderr = client.exec_command(QNAP_COMMAND)
+            exit_status = stdout.channel.recv_exit_status()
+            client.close()
+            logger.info(f"Comando de reinicio enviado a {QNAP_HOST}. Código de salida: {exit_status}")
+            return True, "Comando enviado con éxito."
+        
+        success, message = await loop.run_in_executor(None, ssh_command)
+        return success, message
+
+    except Exception as e:
+        logger.error(f"Fallo crítico en la conexión SSH o ejecución de comando: {e}", exc_info=True)
+        return False, str(e)
+
 
 # --- GENERADORES DE VISTAS PARA EL DASHBOARD ---
 
@@ -186,7 +207,7 @@ def get_status_emoji(torrent_state):
         "downloading": "📥", "pausedDL": "⏸️", "stalledDL": "స్త", "forcedDL": "🔥",
         "uploading": "✅", "pausedUP": "✅", "completed": "✅",
         "checkingDL": "🔄", "checkingUP": "🔄", "error": "❌",
-        "stoppedDL": "⏸️", "stoppedUP": "✅" # AÑADIDOS
+        "stoppedDL": "⏸️", "stoppedUP": "✅", "moving": "🚚" # AÑADIDOS
     }.get(torrent_state, "❓")
 
 def get_tracker_emoticon_for_torrent(torrent, tracker_map):
@@ -213,7 +234,7 @@ async def generate_main_view(qbt_client: qbittorrentapi.Client):
     torrents = qbt_client.torrents_info(sort='added_on', reverse=True)
 
     # --- Lógica de contadores (la que ya funciona bien) ---
-    states = {'downloading': 0, 'seeding': 0, 'paused': 0, 'stalled': 0, 'checking': 0, 'error': 0}
+    states = {'downloading': 0, 'seeding': 0, 'paused': 0, 'stalled': 0, 'checking': 0, 'error': 0, 'moving': 0}
     active_seeding_count = 0
     all_torrents = qbt_client.torrents_info(status_filter='all')
     for t in all_torrents:
@@ -224,6 +245,8 @@ async def generate_main_view(qbt_client: qbittorrentapi.Client):
         # Segundo, clasificamos el estado para los contadores del panel
         if 'paused' in t.state or 'stopped' in t.state:
             states['paused'] += 1
+        elif t.state == 'moving': # <-- AÑADIR ESTA CONDICIÓN
+            states['moving'] += 1
         elif t.state == 'stalledDL':
             states['stalled'] += 1
         elif 'checking' in t.state:
@@ -242,6 +265,7 @@ async def generate_main_view(qbt_client: qbittorrentapi.Client):
     global_ratio = (total_uploaded / total_downloaded) if total_downloaded > 0 else float('inf')
     global_ratio_str = f"{global_ratio:.2f}" if global_ratio != float('inf') else "∞"
 
+    moving_torrents_count = states['moving']
     dl_ing_torrents_count = states['downloading']
     up_ing_torrents_count = active_seeding_count
     paused_torrents_count = states['paused']
@@ -273,7 +297,8 @@ async def generate_main_view(qbt_client: qbittorrentapi.Client):
     downloading_torrents = [t for t in torrents if t.state in ['downloading', 'forcedDL', 'stalledDL', 'checkingDL']]
     paused_torrents = [t for t in torrents if 'paused' in t.state or 'stopped' in t.state]
     seeding_torrents = [t for t in torrents if t.state in ['uploading', 'forcedUP']]
-    active_torrents = downloading_torrents + paused_torrents + seeding_torrents
+    moving_torrents = [t for t in torrents if t.state == 'moving']
+    active_torrents = moving_torrents + downloading_torrents + paused_torrents + seeding_torrents
 
     # --- INICIO DE LA NUEVA SECCIÓN DE ETIQUETAS (VERSIÓN 2 - CORREGIDA) ---
     HNR_TAG = "Hit & Run"
@@ -365,6 +390,7 @@ async def generate_main_view(qbt_client: qbittorrentapi.Client):
         f"│\n"
         f"├───┤ <b>TORRENTS ({total_torrents})</b> ├──────────\n"
         f"│\n"
+        f"│ 🚚 <b>Moviendo:</b> <code>{moving_torrents_count}</code>\n"
         f"│ 📥 <b>Descargando:</b> <code>{dl_ing_torrents_count}</code>\n"
         f"│ ✅ <b>Subiendo:</b> <code>{up_ing_torrents_count}</code>\n"
         f"│ ⏸️ <b>En Pausa:</b> <code>{paused_torrents_count}</code>\n"
@@ -390,10 +416,23 @@ async def generate_main_view(qbt_client: qbittorrentapi.Client):
         text += "\n\n<i>No hay torrents activos para mostrar.</i>"
     else:
         for torrent in torrents_to_display:
-            emoji = get_tracker_emoticon_for_torrent(torrent, TRACKER_EMOTICONS) or get_status_emoji(torrent.state)
-            # Si el torrent es de un tracker privado y está pausado, añadir ⏸️ al lado
-            if emoji in TRACKER_EMOTICONS.values() and ('paused' in torrent.state or 'stopped' in torrent.state):
-                emoji += '⏸️'
+            # 1. El icono principal será el del tracker, o en su defecto, el del estado.
+            main_icon = get_tracker_emoticon_for_torrent(torrent, TRACKER_EMOTICONS) or get_status_emoji(torrent.state)
+            emoji = main_icon
+
+            # 2. Si el estado es 'moviendo' o 'verificando', AÑADE el icono de estado como prefijo.
+            #    Esto asegura que se vean ambos emoticonos.
+            if torrent.state == 'moving' or 'checking' in torrent.state:
+                status_icon = get_status_emoji(torrent.state)
+                # Evita duplicados como "🚚🚚" si no hay icono de tracker
+                if main_icon != status_icon:
+                    emoji = f"{status_icon}{main_icon}"
+
+            # 3. Lógica mejorada para añadir el icono de pausa al final.
+            if ('paused' in torrent.state or 'stopped' in torrent.state):
+                # Evita añadir '⏸️' si el icono principal ya lo es.
+                if main_icon != get_status_emoji('pausedDL'):
+                     emoji += '⏸️'
             progress_percent = f"{torrent.progress * 100:.1f}%"
             name = torrent.name if len(torrent.name) < 22 else torrent.name[:19] + "..."
             speed_str = ""
@@ -627,15 +666,19 @@ async def update_dashboard(context: ContextTypes.DEFAULT_TYPE):
         if not view_manager['connection_lost']:
             logger.error("Se ha perdido la conexión con qBittorrent.")
             text = f"🔴 <b>Conexión perdida con qBittorrent</b>\n\nHora del fallo: {datetime.now().strftime('%H:%M:%S')}\n\nEl bot intentará reconectar automáticamente."
+            buttons = InlineKeyboardMarkup([[InlineKeyboardButton("Reiniciar qBittorrent (QNAP) 🔁", callback_data="system:restart_qbit")]])
             try:
                 await bot.edit_message_text(
                     chat_id=view_manager['chat_id'], message_id=view_manager['message_id'],
-                    text=text, parse_mode='HTML', reply_markup=None # Se elimina el teclado de botones
+                    text=text, parse_mode='HTML', reply_markup=buttons
                 )
-                view_manager['last_content'] = text
-                view_manager['connection_lost'] = True # Marcar que la conexión se ha perdido
+                view_manager['last_content'] = text # Actualizamos el contenido para no re-enviarlo
             except Exception as e:
                 logger.error(f"No se pudo editar el mensaje de error de conexión: {e}")
+
+    except Exception as e:
+        logger.error(f"Error inesperado en el ciclo de actualización: {e}", exc_info=True)
+
 
 # --- MANEJADORES DE COMANDOS Y BOTONES ---
 
@@ -771,6 +814,18 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.sleep(0.5)
                 text, buttons = await generate_main_view(qbt_client)
         
+        # --- ACCIONES DE SISTEMA ---
+        elif view_or_action == 'system':
+            if command == 'restart_qbit':
+                original_text = "🔴 <b>Conexión perdida...</b>"
+                await query.edit_message_text(f"{original_text}\n\n<i>🔄 Enviando comando de reinicio...</i>", parse_mode='HTML')
+                success, message = await restart_qnap_service()
+                if success:
+                    await query.edit_message_text(f"{original_text}\n\n<i>✅ Comando enviado. Esperando 30s a que reinicie...</i>", parse_mode='HTML')
+                else:
+                    await query.edit_message_text(f"{original_text}\n\n<i>❌ Fallo: {html.escape(message)}</i>", parse_mode='HTML', reply_markup=query.message.reply_markup)
+                return # Salimos para que el bucle principal se encargue del resto
+
         # Si se generó una nueva vista, la editamos
         if text and buttons:
             await query.edit_message_text(text=text, reply_markup=buttons, parse_mode='HTML')
